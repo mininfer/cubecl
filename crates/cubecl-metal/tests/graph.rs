@@ -435,11 +435,13 @@ fn metal_graph_dynamic_count_rejected_while_recording() {
         );
     };
 
-    client.graph_prepare().expect("graph_prepare");
+    // Read the ordinary dispatch before planning, when launches execute.
     launch(&client);
     let out = client.read_one(output.clone()).unwrap();
     assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
 
+    client.graph_prepare().expect("graph_prepare");
+    launch(&client);
     client.graph_end_run().expect("graph_end_run");
     client.start_capture().expect("start_capture");
     launch(&client);
