@@ -46,7 +46,7 @@ serde = { workspace = true }
 # clippy work everywhere (the crate itself is empty off-Apple, see lib.rs).
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6"
-objc2-metal = { version = "0.3", features = ["block2", "MTLLibrary", "objc2-core-foundation"] }
+objc2-metal = { version = "0.3", features = ["block2", "MTLLibrary", "MTLResidencySet", "objc2-core-foundation"] }
 objc2-foundation = "0.3"
 block2 = "0.6"
 

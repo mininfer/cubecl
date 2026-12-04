@@ -249,8 +249,8 @@ pub struct MetalQueue {
     submitted_ops: usize,
     /// Max submitted ops before we wait on the GPU to drain.
     max_submitted_ops: usize,
-    /// Last committed command buffer, kept alive for back-pressure waits.
-    last_command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// Fence halfway through the submission window and the work it covers.
+    checkpoint: Option<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, usize)>,
     /// The profile windows open on this stream, and the command buffers they measure.
     pub profile_windows: ProfileWindows,
     /// The first GPU-time fault a completed command buffer reported, sticky
@@ -259,6 +259,12 @@ pub struct MetalQueue {
     /// [`install_completion_handler`] for why the fault lives here and not on
     /// a buffer.
     fault: Arc<Mutex<Option<String>>>,
+}
+
+impl Drop for MetalQueue {
+    fn drop(&mut self) {
+        crate::external::unregister_queue(&self.queue);
+    }
 }
 
 impl MetalQueue {
@@ -393,12 +399,10 @@ impl MetalQueue {
             self.profile_windows.committed(&command_buffer);
         }
 
-        self.last_command_buffer = Some(command_buffer);
-
         self.batch_ops = 0;
         self.batch_bytes = 0;
 
-        self.regulate(ops_in_batch);
+        self.regulate(ops_in_batch, &command_buffer);
 
         MetalEvent::new(self.shared_event.clone(), signal_value, self.fault.clone())
     }
@@ -429,21 +433,28 @@ impl MetalQueue {
                 self.fault.clone(),
             ),
         };
-        event.sync_host()
+        event.sync_host()?;
+        self.checkpoint = None;
+        self.submitted_ops = 0;
+        Ok(())
     }
 
-    /// Waits on a previously submitted command buffer if total queued ops
-    /// exceed `max_submitted_ops`, then resets the counter. The memory is
-    /// cleaned up by its reservations, not here.
-    fn regulate(&mut self, ops_in_batch: usize) {
-        self.submitted_ops += ops_in_batch;
-
+    /// Bound outstanding work while leaving newer command buffers running.
+    fn regulate(&mut self, ops: usize, current: &Retained<ProtocolObject<dyn MTLCommandBuffer>>) {
+        self.submitted_ops += ops;
         if self.submitted_ops >= self.max_submitted_ops {
-            if let Some(cmd_buf) = self.last_command_buffer.take() {
-                (*cmd_buf).waitUntilCompleted();
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            if let Some((fence, covered)) = self.checkpoint.take() {
+                fence.waitUntilCompleted();
+                self.submitted_ops -= covered;
             }
-            self.submitted_ops = 0;
+            if self.submitted_ops >= self.max_submitted_ops {
+                current.waitUntilCompleted();
+                self.submitted_ops = 0;
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        }
+        if self.submitted_ops >= self.max_submitted_ops / 2 && self.checkpoint.is_none() {
+            self.checkpoint = Some((current.clone(), self.submitted_ops));
         }
     }
 }
@@ -724,6 +735,7 @@ impl EventStreamBackend for MetalStreamBackend {
             _ => (40, 40, 512),               // base, pro, and unrecognized
         };
 
+        crate::external::register_queue(&self.device, &queue);
         Ok(MetalStream {
             queue: Box::new(RefCell::new(MetalQueue {
                 queue,
@@ -736,7 +748,7 @@ impl EventStreamBackend for MetalStreamBackend {
                 max_mb_per_batch,
                 submitted_ops: 0,
                 max_submitted_ops,
-                last_command_buffer: None,
+                checkpoint: None,
                 profile_windows: ProfileWindows::default(),
                 fault: Arc::new(Mutex::new(None)),
             })),

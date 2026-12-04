@@ -519,3 +519,53 @@ fn metal_graph_work_that_panics_leaves_no_capture() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     capture_status::a_work_that_panics_leaves_no_capture::<MetalRuntime>();
 }
+
+/// External weight slices must bind the same retained buffer in a normal launch
+/// and in a recorded indirect command. Looking up the tag itself must still work.
+#[test]
+fn external_buffer_offset_survives_graph_capture() {
+    use cubecl_metal::{compute::MetalServer, memory::MetalResource};
+    use objc2_metal::{MTLBuffer, MTLDevice, MTLResource};
+
+    static EXTERNAL: Mutex<Option<(u64, MetalResource)>> = Mutex::new(None);
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = MetalRuntime::client(&Default::default());
+    let tag = client.memory_dedicated_allocation((), |()| client.empty(256));
+    let address = client
+        .get_resource::<MetalServer>(tag.clone())
+        .unwrap()
+        .resource()
+        .buffer()
+        .gpuAddress();
+    let mut values = [0.0f32; 68];
+    values[64..].copy_from_slice(&[3., 4., 5., 6.]);
+    let data = client.create_from_slice(f32::as_bytes(&values));
+    let storage = client.get_resource::<MetalServer>(data.clone()).unwrap();
+    *EXTERNAL.lock().unwrap() = Some((address, storage.resource().clone()));
+    cubecl_metal::set_external_buffer_resolver(|device, tag| {
+        let reg = EXTERNAL.lock().unwrap();
+        let (key, resource) = reg.as_ref()?;
+        (*key == tag && device.registryID() == resource.buffer().device().registryID())
+            .then(|| (resource.retained(), resource.offset() as u64 + 256))
+    });
+
+    let out = client.empty(16);
+    launch_add_one(&client, &tag, &out);
+    assert_eq!(
+        f32::from_bytes(&client.read_one(out.clone()).unwrap()),
+        &[4., 5., 6., 7.]
+    );
+    client.graph_prepare().unwrap();
+    launch_add_one(&client, &tag, &out);
+    client.graph_end_run().unwrap();
+    client.start_capture().unwrap();
+    launch_add_one(&client, &tag, &out);
+    let graph = client.stop_capture().unwrap();
+    *EXTERNAL.lock().unwrap() = None;
+    client.write(&out, Bytes::from_elems(vec![0.0f32; 4]));
+    unsafe { graph.replay() }.unwrap();
+    assert_eq!(
+        f32::from_bytes(&client.read_one(out).unwrap()),
+        &[4., 5., 6., 7.]
+    );
+}

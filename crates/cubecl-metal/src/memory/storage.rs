@@ -24,6 +24,25 @@ unsafe impl Send for MetalResource {}
 unsafe impl Sync for MetalResource {}
 
 impl MetalResource {
+    /// Resolve application-owned storage once, before a launch is encoded or captured.
+    pub(crate) fn for_dispatch(self) -> Result<Self, IoError> {
+        let Some((buffer, base)) = crate::external::resolve(self.buffer()) else {
+            return Ok(self);
+        };
+        let offset = base
+            .checked_add(self.offset)
+            .filter(|&n| n < buffer.length() as u64)
+            .ok_or_else(|| IoError::Unknown {
+                description: "external Metal binding starts outside its backing buffer".into(),
+                backtrace: BackTrace::capture(),
+            })?;
+        let size = self.size.min(buffer.length() as u64 - offset);
+        Ok(Self {
+            buffer,
+            offset,
+            size,
+        })
+    }
     /// The buffer the slice is carved from.
     pub fn buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.buffer

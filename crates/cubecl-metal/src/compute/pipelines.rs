@@ -99,6 +99,9 @@ impl CompilationTarget for MetalPipelines {
         artifact: MetalArtifact,
         _source: Option<&str>,
     ) -> bool {
+        if super::artifact::needs_msl4(&artifact.entry.source) {
+            return false;
+        }
         self.msl_store.keep(&id.kernel, artifact.entry, None)
     }
 }

@@ -16,8 +16,12 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLCompileOptions, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice,
-    MTLLibrary, MTLPipelineOption,
+    MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLPipelineOption,
 };
+
+pub(super) fn needs_msl4(source: &str) -> bool {
+    source.contains("<metal_tensor>") || source.contains("/* msl4 */")
+}
 
 /// Compiles kernels to MSL for one Metal device, and has the device build
 /// their pipelines.
@@ -29,6 +33,9 @@ pub(crate) struct MetalArtifactCompiler {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     properties: DeviceProperties,
     options: cubecl_cpp::shared::CompilationOptions,
+    msl4_libraries: std::sync::Mutex<
+        std::collections::HashMap<String, Retained<ProtocolObject<dyn MTLLibrary>>>,
+    >,
 }
 
 impl MetalArtifactCompiler {
@@ -41,6 +48,7 @@ impl MetalArtifactCompiler {
             device,
             properties,
             options,
+            msl4_libraries: Default::default(),
         }
     }
 
@@ -157,8 +165,6 @@ impl MetalArtifactCompiler {
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, CompilationError> {
         use objc2_metal::MTLDevice;
 
-        let source_ns = NSString::from_str(source);
-
         // The driver's default options, as wgpu-msl compiles the same MSL with: its newest
         // language version and fast math, so the two Metal runtimes give the same results. Fast
         // math contracts whatever the source's pragma says, so a kernel that turned contraction
@@ -166,13 +172,33 @@ impl MetalArtifactCompiler {
         let options = MTLCompileOptions::new();
         #[allow(deprecated)]
         options.setFastMathEnabled(!source_forbids_contraction(source));
-        let library = self
-            .device
-            .newLibraryWithSource_options_error(&source_ns, Some(&options))
-            .map_err(|err| CompilationError::Generic {
-                reason: format!("Failed to compile MSL: {:?}", err.localizedDescription()),
-                backtrace: BackTrace::capture(),
-            })?;
+        let compile = || {
+            self.device
+                .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
+                .map_err(|err| CompilationError::Generic {
+                    reason: format!("Failed to compile MSL: {:?}", err.localizedDescription()),
+                    backtrace: BackTrace::capture(),
+                })
+        };
+        let library = if needs_msl4(source) {
+            if !self.device.supportsFamily(MTLGPUFamily::Metal4) {
+                return Err(CompilationError::Generic {
+                    reason: "kernel requires Metal 4".into(),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+            options.setLanguageVersion(MTLLanguageVersion(4 << 16));
+            let mut libraries = self.msl4_libraries.lock().unwrap();
+            if let Some(library) = libraries.get(source) {
+                library.clone()
+            } else {
+                let library = compile()?;
+                libraries.insert(source.to_owned(), library.clone());
+                library
+            }
+        } else {
+            compile()?
+        };
 
         let entrypoint_ns = NSString::from_str(entrypoint_name);
         let function = library.newFunctionWithName(&entrypoint_ns).ok_or_else(|| {

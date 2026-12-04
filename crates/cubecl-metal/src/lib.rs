@@ -5,10 +5,15 @@
 
 pub mod compute;
 pub mod device;
+mod external;
 pub mod memory;
 pub mod runtime;
 
 pub use device::{MetalDevice, register_device};
+pub use external::{
+    ExternalBufferResolver, attach_residency_set, detach_residency_set,
+    set_external_buffer_resolver,
+};
 pub use runtime::MetalRuntime;
 
 pub(crate) type MetalCompiler = cubecl_cpp::shared::CppCompiler<cubecl_cpp::target::Metal>;

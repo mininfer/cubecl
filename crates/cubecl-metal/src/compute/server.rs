@@ -9,8 +9,10 @@
 use crate::compute::driver::MetalBindings;
 use crate::compute::{Captures, Command, Window};
 use crate::{
-    compute::context::MetalContext, compute::pipelines::MetalCompiledKernel,
-    compute::stream::MetalStreamBackend, memory::MetalStorage,
+    compute::context::MetalContext,
+    compute::pipelines::MetalCompiledKernel,
+    compute::stream::MetalStreamBackend,
+    memory::{MetalResource, MetalStorage},
 };
 use cubecl_common::{
     bytes::Bytes,
@@ -222,7 +224,9 @@ impl MetalServer {
         let buffers = resources
             .into_iter()
             .map(|resource| match resource {
-                KernelResource::Buffer(binding) => command.resource(binding),
+                KernelResource::Buffer(binding) => command
+                    .resource(binding)
+                    .and_then(MetalResource::for_dispatch),
                 KernelResource::TensorMap(_) => panic!("Tensor maps not supported on Metal"),
                 KernelResource::Peer(_) => {
                     unreachable!("Metal shares no memory between devices, so no binding is a peer")
